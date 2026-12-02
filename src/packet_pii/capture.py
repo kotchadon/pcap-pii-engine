@@ -644,12 +644,21 @@ class ReassemblyResult:
     source_ranges: tuple[StreamSourceRange, ...] = ()
 
 
-def reassemble_detailed(segments: list[TcpPacket]) -> ReassemblyResult:
-    """Reassemble ONE direction of ONE session within a 16 MiB window.
+DEFAULT_DIRECTION_LIMIT_BYTES = 16 * 1024 * 1024
+MAX_DIRECTION_LIMIT_BYTES = 256 * 1024 * 1024
+
+
+def reassemble_detailed(segments: list[TcpPacket], *,
+                        max_direction_bytes: int = DEFAULT_DIRECTION_LIMIT_BYTES,
+                        memory_check=None) -> ReassemblyResult:
+    """Reassemble one TCP direction within an explicit bounded byte window.
 
     Equal-sequence ties retain capture order; overlaps must match exactly. Gaps
     stop assembly. Missing SYN/FIN are unknown coverage, not inferred loss.
     """
+    if type(max_direction_bytes) is not int or not 0 < max_direction_bytes <= MAX_DIRECTION_LIMIT_BYTES:
+        raise ValueError('Invalid TCP direction byte budget')
+    next_memory_check = DEFAULT_DIRECTION_LIMIT_BYTES
     notes: list[str] = []
     mappings: list[StreamSourceRange] = []
     base = None
@@ -717,8 +726,12 @@ def reassemble_detailed(segments: list[TcpPacket]) -> ReassemblyResult:
             if label not in notes:
                 notes.append(label)
         extension = payload[overlap:]
-        if len(out) + len(extension) > 16 * 1024 * 1024:
+        new_length = len(out) + len(extension)
+        if new_length > max_direction_bytes:
             return result(bytes(out), True, 'direction_limit')
+        if memory_check is not None and new_length >= next_memory_check:
+            memory_check()
+            next_memory_check = new_length + 8 * 1024 * 1024
         for source in packet.source_ranges:
             source_start, source_end = max(overlap, source.payload_start), min(len(payload), source.payload_end)
             if source_start < source_end:
@@ -733,6 +746,8 @@ def reassemble_detailed(segments: list[TcpPacket]) -> ReassemblyResult:
             if fin_at != len(out):
                 safe = bytes(out[:max(0, fin_at)]) if fin_at < len(out) else bytes(out)
                 return result(bytes(out), True, 'fin_boundary_mismatch', safe)
+    if memory_check is not None and len(out) >= DEFAULT_DIRECTION_LIMIT_BYTES:
+        memory_check()
     return result(bytes(out), reset)
 
 
