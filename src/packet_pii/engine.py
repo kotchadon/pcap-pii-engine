@@ -6,7 +6,7 @@ missing session context.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +21,8 @@ from .memory import current_rss_bytes as _current_rss_bytes
 
 from .investigation import message_metadata
 from .capture import (CaptureDiagnostics, read_frames, decode_tcp, decode_tcp_with_reason, EVIDENCE_LOSS_REASONS,
-                      endpoint_key, reassemble_detailed, sequence_offset, split_tcp_sessions, TcpPacket, TcpDecoder, with_endpoints)
+                      endpoint_key, reassemble_detailed, sequence_offset, split_tcp_sessions, TcpPacket, TcpDecoder, with_endpoints,
+                      DEFAULT_DIRECTION_LIMIT_BYTES, MAX_DIRECTION_LIMIT_BYTES)
 from .http_extract import (HttpMessage, parse_http_stream_detailed, parse_http_stream_with_spans, extract_fields, body_skip_reason,
                            MAX_MESSAGES, MAX_FIELDS)
 from .http_evidence import evidence_for_fields
@@ -61,7 +62,7 @@ class AnalysisLimits:
     def __post_init__(self) -> None:
         ceilings = dict(max_capture_bytes=512*MIB, max_packets=2_000_000,
                         max_flows=300_000, max_tcp_payload_bytes=512*MIB,
-                        max_report_bytes=2*GIB, max_findings=4_000_000,
+                        max_report_bytes=6*GIB, max_findings=4_000_000,
                         max_memory_bytes=6*GIB)
         for key, value in asdict(self).items():
             if type(value) is not int or value <= 0:
@@ -81,9 +82,15 @@ class AnalysisLimits:
                            max_flows=300_000, max_tcp_payload_bytes=480*MIB,
                            max_report_bytes=2*GIB, max_findings=4_000_000,
                            max_memory_bytes=4*GIB),
+            # Separate opt-in evidence budget: no extra RAM or packet allowance.
+            # Requires a disk-backed indexed report and free-disk reservation.
+            'dense': dict(max_capture_bytes=512*MIB, max_packets=2_000_000,
+                          max_flows=300_000, max_tcp_payload_bytes=480*MIB,
+                          max_report_bytes=6*GIB, max_findings=4_000_000,
+                          max_memory_bytes=4*GIB),
         }
         if profile not in profiles:
-            raise ValueError('profile must be standard, large or stress')
+            raise ValueError('profile must be standard, large, stress or dense')
         return cls(**(profiles[profile] | overrides))
 
 
@@ -253,6 +260,13 @@ def _analyze(path: str | Path, threshold: float = 0.8,
         raise TypeError('limits must be AnalysisLimits')
     guard = _memory_guard if _memory_guard is not None else _MemoryGuard(budget)
     _check_memory(budget, guard, "start")
+    # Dense is the explicit opt-in large-evidence path. Preserve every
+    # ordinary profile's legacy 16 MiB TCP direction limit. This is still
+    # bounded by the overall TCP payload budget and the supported ceiling.
+    direction_budget = (min(MAX_DIRECTION_LIMIT_BYTES, budget.max_tcp_payload_bytes)
+                        if profile == 'dense' else DEFAULT_DIRECTION_LIMIT_BYTES)
+    def check_reassembly_memory():
+        _check_memory(budget, guard, 'tcp_reassembly')
     if ml_work_budget is not None:
         if ml_budget is not None:
             raise ValueError('Choose ml_budget or ml_work_budget, not both')
@@ -336,6 +350,7 @@ def _analyze(path: str | Path, threshold: float = 0.8,
 
     findings = [] if _rows is None else _rows.findings
     http_count = http_flows = gaps = unterminated = http_uncertain_streams = 0
+    unsafe_tcp_reasons = Counter()
     bodies_skipped: dict[str, int] = {}
     http2_streams = tls_streams = 0
     http2_connections_decoded = http2_messages = 0
@@ -429,7 +444,16 @@ def _analyze(path: str | Path, threshold: float = 0.8,
             assemblies = {}
             for direction, segs in directions.items():
                 tick = time.perf_counter()
-                assemblies[direction] = reassemble_detailed(segs)
+                if profile == 'dense':
+                    assembled = reassemble_detailed(
+                        segs, max_direction_bytes=direction_budget,
+                        memory_check=check_reassembly_memory)
+                    assemblies[direction] = assembled
+                    if len(assembled.data) >= DEFAULT_DIRECTION_LIMIT_BYTES:
+                        check_reassembly_memory()
+                    del assembled
+                else:
+                    assemblies[direction] = reassemble_detailed(segs)
                 stages['reassembly'] += time.perf_counter()-tick
             stream_ids = {d: f'{fid}_direction_{n}' for n, d in enumerate(directions)}
             h2_client = next((d for d, a in assemblies.items() if a.safe_prefix.startswith(PREFACE)), None)
@@ -469,6 +493,18 @@ def _analyze(path: str | Path, threshold: float = 0.8,
                 if missing:
                     gaps += 1
                     flow_gaps += 1
+                    # The legacy stream_gaps counter includes all unsafe TCP
+                    # directions, not only missing packet bytes. An observed
+                    # reset or conflicting overlap is a different uncertainty.
+                    # Preserve the conservative incomplete flag, but expose
+                    # the actual reason instead of claiming packet loss.
+                    issues = {'sequence_gap', 'conflicting_overlap',
+                              'fin_boundary_mismatch', 'direction_limit',
+                              'fragment_identity_reuse', 'mixed_directions',
+                              'multiple_handshakes', 'reset_observed'}
+                    seen = issues.intersection(assembled.diagnostics)
+                    for reason in seen or {'unclassified_unsafe_stream'}:
+                        unsafe_tcp_reasons[reason] += 1
                 tick = time.perf_counter()
                 if h2_result is not None:
                     notes = [d for d in h2_result.diagnostics if d['direction'] ==
@@ -788,6 +824,7 @@ def _analyze(path: str | Path, threshold: float = 0.8,
             'ml_inference_failed': False,
             'ml_incomplete': ml_skipped > 0,
             'stream_gaps': gaps,
+            'tcp_unsafe_stream_reasons': dict(sorted(unsafe_tcp_reasons.items())),
             'unterminated_http_messages': unterminated,
             'http_incomplete_streams': unterminated,
             'http_uncertain_streams': http_uncertain_streams,
@@ -873,6 +910,7 @@ def analyze_to_report(path: str | Path, target: str | Path, threshold: float = 0
                       profile: str = 'standard', overwrite: bool = False,
                       display_nonsecret_values: bool = False,
                       progress=None, timings=None, row_observer=None, encoded_row_observer=None,
+                      row_storage_factory=None,
                       ml_detector: ContextualPIIDetector | None = None,
                       ml_budget: 'MLWorkBudget | str | None' = None,
             ml_work_budget: 'LegacyMLWorkBudget | None' = None,
@@ -885,6 +923,8 @@ def analyze_to_report(path: str | Path, target: str | Path, threshold: float = 0
     before publication; complete is a non-cancellable notification.
     ``encoded_row_observer(kind, row, json_text)`` may reuse the exact spooled
     representation for indexing. Observers must not mutate rows.
+    ``row_storage_factory`` lets dashboard scans use their SQLite index as
+    the only row spool; the standalone CLI output stays unchanged.
     """
     from .reporting import ReportSpool, ReportLimitError, write_private_report
     source, output = Path(path), Path(target)
@@ -899,8 +939,11 @@ def analyze_to_report(path: str | Path, target: str | Path, threshold: float = 0
     guard = _MemoryGuard(budget)
     clock=time.monotonic()
     try:
-        with ReportSpool(output.parent,budget.max_report_bytes,row_observer=row_observer,
-                         encoded_row_observer=encoded_row_observer) as rows:
+        storage = (ReportSpool(output.parent, budget.max_report_bytes,
+                               row_observer=row_observer,
+                               encoded_row_observer=encoded_row_observer)
+                   if row_storage_factory is None else row_storage_factory(budget.max_report_bytes))
+        with storage as rows:
             report = _analyze(source,threshold,include_values,limits=budget,profile=profile,
                               display_nonsecret_values=display_nonsecret_values,
                               progress=progress,_rows=rows,timings=timings,ml_detector=ml_detector,ml_budget=ml_budget, ml_work_budget=ml_work_budget,
