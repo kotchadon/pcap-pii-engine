@@ -105,3 +105,39 @@ def test_earliest_conflicting_fin_caps_every_result():
     result = reassemble_detailed([pkt(100,flags=2),pkt(101,b'ABCDEF'),
                                   pkt(110,flags=1),pkt(104,flags=1)])
     assert result.safe_prefix == b'ABC' and result.unsafe
+
+
+def test_opt_in_long_tcp_direction_recovers_bytes_beyond_legacy_limit():
+    from packet_pii.capture import DEFAULT_DIRECTION_LIMIT_BYTES
+    chunk = b'A' * (1024 * 1024)
+    tail = b'email=long-stream@example.test'
+    base = 1001
+    segments = [pkt(base - 1, flags=2)]
+    segments.extend(pkt(base + i * len(chunk), chunk) for i in range(17))
+    segments.extend([pkt(base + 17 * len(chunk), tail),
+                     pkt(base + 17 * len(chunk) + len(tail), flags=1)])
+    old = reassemble_detailed(segments)
+    assert old.unsafe and 'direction_limit' in old.diagnostics
+    assert len(old.safe_prefix) == DEFAULT_DIRECTION_LIMIT_BYTES
+    checks = []
+    new = reassemble_detailed(segments, max_direction_bytes=32 * len(chunk),
+                              memory_check=lambda: checks.append(True))
+    assert new.safe_prefix == chunk * 17 + tail
+    assert not new.unsafe and not new.diagnostics
+    assert checks
+    # A genuine sequence gap must remain unsafe even with more capacity.
+    broken = segments[:17] + segments[18:]
+    gap = reassemble_detailed(broken, max_direction_bytes=32 * len(chunk))
+    assert gap.unsafe and 'sequence_gap' in gap.diagnostics
+
+
+def test_explicit_tcp_direction_budget_remains_bounded():
+    import pytest
+    from packet_pii.capture import MAX_DIRECTION_LIMIT_BYTES
+    for value in (0, -1, True, MAX_DIRECTION_LIMIT_BYTES + 1):
+        with pytest.raises(ValueError, match='TCP direction byte budget'):
+            reassemble_detailed([], max_direction_bytes=value)
+    result = reassemble_detailed([pkt(100, b'ABC'), pkt(103, b'DEF')],
+                                  max_direction_bytes=4)
+    assert result.safe_prefix == b'ABC'
+    assert result.unsafe and 'direction_limit' in result.diagnostics
