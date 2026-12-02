@@ -21,7 +21,8 @@ from .memory import current_rss_bytes as _current_rss_bytes
 
 from .investigation import message_metadata
 from .capture import (CaptureDiagnostics, read_frames, decode_tcp, decode_tcp_with_reason, EVIDENCE_LOSS_REASONS,
-                      endpoint_key, reassemble_detailed, sequence_offset, split_tcp_sessions, TcpPacket, TcpDecoder, with_endpoints)
+                      endpoint_key, reassemble_detailed, sequence_offset, split_tcp_sessions, TcpPacket, TcpDecoder, with_endpoints,
+                      DEFAULT_DIRECTION_LIMIT_BYTES, MAX_DIRECTION_LIMIT_BYTES)
 from .http_extract import (HttpMessage, parse_http_stream_detailed, parse_http_stream_with_spans, extract_fields, body_skip_reason,
                            MAX_MESSAGES, MAX_FIELDS)
 from .http_evidence import evidence_for_fields
@@ -259,6 +260,13 @@ def _analyze(path: str | Path, threshold: float = 0.8,
         raise TypeError('limits must be AnalysisLimits')
     guard = _memory_guard if _memory_guard is not None else _MemoryGuard(budget)
     _check_memory(budget, guard, "start")
+    # Dense is the explicit opt-in large-evidence path. Preserve every
+    # ordinary profile's legacy 16 MiB TCP direction limit. This is still
+    # bounded by the overall TCP payload budget and the supported ceiling.
+    direction_budget = (min(MAX_DIRECTION_LIMIT_BYTES, budget.max_tcp_payload_bytes)
+                        if profile == 'dense' else DEFAULT_DIRECTION_LIMIT_BYTES)
+    def check_reassembly_memory():
+        _check_memory(budget, guard, 'tcp_reassembly')
     if ml_work_budget is not None:
         if ml_budget is not None:
             raise ValueError('Choose ml_budget or ml_work_budget, not both')
@@ -436,7 +444,16 @@ def _analyze(path: str | Path, threshold: float = 0.8,
             assemblies = {}
             for direction, segs in directions.items():
                 tick = time.perf_counter()
-                assemblies[direction] = reassemble_detailed(segs)
+                if profile == 'dense':
+                    assembled = reassemble_detailed(
+                        segs, max_direction_bytes=direction_budget,
+                        memory_check=check_reassembly_memory)
+                    assemblies[direction] = assembled
+                    if len(assembled.data) >= DEFAULT_DIRECTION_LIMIT_BYTES:
+                        check_reassembly_memory()
+                    del assembled
+                else:
+                    assemblies[direction] = reassemble_detailed(segs)
                 stages['reassembly'] += time.perf_counter()-tick
             stream_ids = {d: f'{fid}_direction_{n}' for n, d in enumerate(directions)}
             h2_client = next((d for d, a in assemblies.items() if a.safe_prefix.startswith(PREFACE)), None)
